@@ -93,6 +93,7 @@ func toolList() []toolDef {
 				"keepalive_interval": pInt("Keepalive interval in seconds (default 30, 0 = off)."),
 				"auto_reconnect":     pBool("Transparently reconnect on next use after a drop (default true)."),
 				"replace":            pBool("If ssh_session exists for a different target (or you want a fresh connection), close it and reconnect."),
+				"persist":            pBool("Restore this session after a daemon/container restart (default true; not possible with password/inline-key/passphrase auth)."),
 			})),
 		tool("ssh_disconnect", "Disconnect", "Close an SSH session and everything attached to it (shells, forwards).",
 			destructive, schema([]string{"ssh_session"}, withSession(map[string]any{}))),
@@ -130,7 +131,7 @@ func toolList() []toolDef {
 				"data":          pStr("Text to send (escape sequences allowed, e.g. \\u0003 for Ctrl-C)."),
 				"newline":       pBool("Append Enter (\\r) after data (default false)."),
 				"ctrl":          pStr("Send a control key after data, e.g. \"c\" for Ctrl-C, \"d\" for Ctrl-D, \"z\", \"l\"."),
-				"read_after_ms": pInt("Wait up to this long for output and return it (default 1000; 0 = don't read)."),
+				"read_after_ms": pInt("Wait up to this long for output and return it (default 1000, or 30000 with wait_for; 0 = don't read)."),
 				"wait_for":      pStr("Regex: keep reading until the output matches (bounded by read_after_ms)."),
 			}))),
 		tool("ssh_shell_read", "Read shell", "Read unread output from a shell. Without wait_for, returns once output goes quiet; with wait_for, waits for a regex match.",
@@ -353,7 +354,15 @@ func dispatch(d *daemon, name string, raw json.RawMessage) ([]string, error) {
 	}
 	m := d.mgr
 	sid := a.str(sessionAliases...)
-	sess := func() (*Session, error) { return m.Get(sid) }
+	// [2026-12-01 21:31 UTC] OLD — shell/file calls did not count as activity, so busy sessions were closed as idle. Safe to delete this commented block:
+	// 	sess := func() (*Session, error) { return m.Get(sid) }
+	sess := func() (*Session, error) {
+		s, err := m.Get(sid)
+		if err == nil {
+			s.touch()
+		}
+		return s, err
+	}
 
 	switch name {
 	case "ssh_status":
@@ -399,12 +408,29 @@ func dispatch(d *daemon, name string, raw json.RawMessage) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
+		// [2026-12-01 21:31 UTC] OLD — added the persist option and a note when a session cannot be persisted. Safe to delete this commented block:
+		// 		verb := "connected"
+		// 		if reused {
+		// 			verb = "already connected (reused)"
+		// 		}
+		// 		info := s.Info()
+		// 		return []string{fmt.Sprintf("%s: ssh_session=%q -> %s\n%s", verb, s.ID, info.Target, asJSON(info))}, nil
 		verb := "connected"
 		if reused {
 			verb = "already connected (reused)"
 		}
+		if !reused && !a.boolean("persist", true) && s.persist {
+			s.mu.Lock()
+			s.persist = false
+			s.mu.Unlock()
+			m.save()
+		}
 		info := s.Info()
-		return []string{fmt.Sprintf("%s: ssh_session=%q -> %s\n%s", verb, s.ID, info.Target, asJSON(info))}, nil
+		out := []string{fmt.Sprintf("%s: ssh_session=%q -> %s\n%s", verb, s.ID, info.Target, asJSON(info))}
+		if !reused && m.cfg.Persist && a.boolean("persist", true) && !o.persistable() {
+			out = append(out, "note: not persisted across daemon restarts because it uses a password, inline key or passphrase (secrets are never written to disk)")
+		}
+		return out, nil
 
 	case "ssh_disconnect":
 		if err := m.Disconnect(sid); err != nil {
@@ -514,7 +540,16 @@ func dispatch(d *daemon, name string, raw json.RawMessage) ([]string, error) {
 		if err := sh.Write(data); err != nil {
 			return nil, err
 		}
-		wait := clampDur(a.num("read_after_ms", 1000), time.Second, 10*time.Minute)
+		// [2026-12-01 21:31 UTC] OLD — with wait_for set, the 1s default wait was too short to ever match. Safe to delete this commented block:
+		// 		wait := clampDur(a.num("read_after_ms", 1000), time.Second, 10*time.Minute)
+		// 		if wait == 0 {
+		// 			return []string{fmt.Sprintf("sent %d bytes", len(data))}, nil
+		// 		}
+		defWait := 1000.0
+		if a.str("wait_for") != "" {
+			defWait = 30000
+		}
+		wait := clampDur(a.num("read_after_ms", defWait), time.Duration(defWait)*time.Millisecond, 10*time.Minute)
 		if wait == 0 {
 			return []string{fmt.Sprintf("sent %d bytes", len(data))}, nil
 		}
@@ -798,7 +833,10 @@ func dispatch(d *daemon, name string, raw json.RawMessage) ([]string, error) {
 		}
 		return []string{fmt.Sprintf("forward %q cancelled", id)}, nil
 	}
-	return nil, fmt.Errorf("unknown tool %q", name)
+	// [2026-12-01 21:31 UTC] OLD — say which daemon version answered, to explain version mismatches. Safe to delete this commented block:
+	// 	return nil, fmt.Errorf("unknown tool %q", name)
+	// }
+	return nil, fmt.Errorf("unknown tool %q in daemon %s (an older daemon may still be running: sshmcp stop)", name, version)
 }
 
 func joinHP(h string, p int) string { return net.JoinHostPort(strings.Trim(h, "[]"), strconv.Itoa(p)) }

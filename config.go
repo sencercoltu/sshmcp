@@ -20,6 +20,7 @@ type Config struct {
 	Keepalive     time.Duration
 	SessionIdle   time.Duration
 	IdleExit      time.Duration
+	Persist       bool // save sessions to sessions.json and restore them after a daemon restart
 }
 
 func loadConfig() Config {
@@ -41,6 +42,7 @@ func loadConfig() Config {
 	c.Keepalive = envDuration("SSHMCP_KEEPALIVE", 30*time.Second)
 	c.SessionIdle = envDuration("SSHMCP_SESSION_IDLE", 0)
 	c.IdleExit = envDuration("SSHMCP_IDLE_EXIT", 0)
+	c.Persist = envBool("SSHMCP_PERSIST", true)
 	return c
 }
 
@@ -75,6 +77,16 @@ func envDuration(k string, def time.Duration) time.Duration {
 	}
 	if d, err := time.ParseDuration(v); err == nil {
 		return d
+	}
+	return def
+}
+
+func envBool(k string, def bool) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(k))) {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
 	}
 	return def
 }

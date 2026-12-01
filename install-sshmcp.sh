@@ -1,8 +1,8 @@
 #!/bin/sh
 # install-sshmcp.sh — install/upgrade sshmcp for MCPJungle, run on the Docker HOST.
 #
-#   wget -qO- https://raw.githubusercontent.com/sencercoltu/sshmcp/main/install-sshmcp.sh | sh
-#   wget -qO- https://raw.githubusercontent.com/sencercoltu/sshmcp/main/install-sshmcp.sh | sh -s -- --no-register
+#   wget -qO- https://raw.githubusercontent.com/sencercoltu/sshmcp/main/install-sshmcp.sh | sudo sh
+#   wget -qO- https://raw.githubusercontent.com/sencercoltu/sshmcp/main/install-sshmcp.sh | sudo sh -s -- --no-register
 #
 # Downloads the latest sshmcp release into the directory that MCPJungle mounts as /root
 # (default /docker/mcpjungle/root -> /root), verifies its SHA256, writes the MCPJungle
@@ -47,7 +47,7 @@ Install/upgrade sshmcp for MCPJungle (run on the Docker host).
   --version VER     sshmcp release, e.g. 0.1.2 (default latest)
   --no-register     only install the binary and write the config
   --restart         stop a running older daemon even if it has open sessions
-Piped usage: wget -qO- .../install-sshmcp.sh | sh -s -- [options]
+Piped usage: wget -qO- .../install-sshmcp.sh | sudo sh -s -- [options]
 USAGE
 }
 
@@ -70,7 +70,15 @@ BIN_CTR="/root/.local/bin/sshmcp"
 CFG_HOST="$ROOT/.config/sshmcp/mcpjungle-$SERVER.json"
 CFG_CTR="/root/.config/sshmcp/mcpjungle-$SERVER.json"
 
+# [2026-12-01 21:31 UTC] OLD — a non-root run failed later with a raw mkdir error; now checked up front. Safe to delete this commented block:
+# [ -d "$ROOT" ] || die "$ROOT does not exist (is it the dir mounted as /root in the $CONTAINER container? use --root)"
 [ -d "$ROOT" ] || die "$ROOT does not exist (is it the dir mounted as /root in the $CONTAINER container? use --root)"
+# Everything under ROOT is owned by the container's root user: check write access before downloading.
+for d in "$ROOT" "$ROOT/.local" "$ROOT/.local/bin" "$ROOT/.config"; do
+  if [ -e "$d" ] && [ ! -w "$d" ]; then
+    die "no write access to $d - run as root:  wget -qO- https://raw.githubusercontent.com/$REPO/main/install-sshmcp.sh | sudo sh"
+  fi
+done
 
 # ---- platform (host arch == container arch) ------------------------------------
 case "$(uname -m)" in
@@ -149,11 +157,29 @@ EOF
 log "Wrote $CFG_HOST"
 
 # ---- container-side steps --------------------------------------------------------------
-if ! command -v docker >/dev/null 2>&1 || ! docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null | grep -q true; then
-  warn "container '$CONTAINER' is not running (or docker is unavailable); skipping registration"
+# [2026-12-01 21:31 UTC] OLD — a docker permission error was reported as 'container not running'. Safe to delete this commented block:
+# if ! command -v docker >/dev/null 2>&1 || ! docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null | grep -q true; then
+#   warn "container '$CONTAINER' is not running (or docker is unavailable); skipping registration"
+#   log "Later, inside the container: mcpjungle register -c $CFG_CTR"
+#   exit 0
+# fi
+if ! command -v docker >/dev/null 2>&1; then
+  warn "docker not found; skipping registration"
   log "Later, inside the container: mcpjungle register -c $CFG_CTR"
   exit 0
 fi
+state="$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>&1 || true)"
+case "$state" in
+  true) ;;
+  *"permission denied"*)
+    warn "no permission to use docker; skipping registration (rerun with sudo, or add $(id -un) to the docker group)"
+    log "Or, inside the container: mcpjungle register -c $CFG_CTR"
+    exit 0 ;;
+  *)
+    warn "container '$CONTAINER' is not running or does not exist; skipping registration"
+    log "Later, inside the container: mcpjungle register -c $CFG_CTR"
+    exit 0 ;;
+esac
 
 # zombie reaping: the daemon outlives the stdio processes that spawn it
 if [ "$(docker inspect -f '{{.HostConfig.Init}}' "$CONTAINER" 2>/dev/null)" != "true" ]; then

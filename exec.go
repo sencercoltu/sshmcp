@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -112,7 +114,43 @@ func buildCommand(o execOptions) string {
 	return cmd
 }
 
+var envNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// sudoNeedsPassword reports whether sudo on the remote host would prompt for a
+// password. Without this check, a NOPASSWD rule (or cached credentials) means
+// sudo never reads the password and the command receives it on stdin instead.
+func (s *Session) sudoNeedsPassword() (bool, error) {
+	ss, err := s.NewSSHSession()
+	if err != nil {
+		return false, err
+	}
+	defer ss.Close()
+	err = ss.Run("sudo -n true >/dev/null 2>&1")
+	if err == nil {
+		return false, nil
+	}
+	var ee *ssh.ExitError
+	if errors.As(err, &ee) {
+		return true, nil
+	}
+	return false, err
+}
+
 func (s *Session) Exec(o execOptions) (*execResult, error) {
+	for k := range o.Env {
+		if !envNameRe.MatchString(k) {
+			return nil, fmt.Errorf("invalid environment variable name %q", k)
+		}
+	}
+	if o.Sudo && o.SudoPassword != "" {
+		need, err := s.sudoNeedsPassword()
+		if err != nil {
+			return nil, err
+		}
+		if !need {
+			o.SudoPassword = "" // buildCommand then uses sudo -n and nothing extra goes to stdin
+		}
+	}
 	ss, err := s.NewSSHSession()
 	if err != nil {
 		return nil, err

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"sync"
@@ -46,8 +47,9 @@ type stdioServer struct {
 	outMu sync.Mutex
 	wg    sync.WaitGroup
 
-	ensureOnce sync.Once
-	ensureErr  error
+	ensureOnce    sync.Once
+	ensureErr     error
+	daemonVersion string
 }
 
 func runStdio(cfg Config) error {
@@ -178,7 +180,19 @@ func (s *stdioServer) callTool(params json.RawMessage) map[string]any {
 	}
 	// First call in this process: make sure a daemon of our version is up
 	// (also replaces an outdated daemon that holds no sessions).
-	s.ensureOnce.Do(func() { s.ensureErr = ensureDaemon(s.cfg) })
+	// [2026-12-01 21:31 UTC] OLD — also remember the daemon version so a mismatch can be reported. Safe to delete this commented block:
+	// 	s.ensureOnce.Do(func() { s.ensureErr = ensureDaemon(s.cfg) })
+	// 	if s.ensureErr != nil {
+	// 		return toolResult([]string{"could not start sshmcp daemon: " + s.ensureErr.Error()}, true)
+	// 	}
+	s.ensureOnce.Do(func() {
+		s.ensureErr = ensureDaemon(s.cfg)
+		if s.ensureErr == nil {
+			if p, err := pingDaemon(s.cfg); err == nil {
+				s.daemonVersion = p.Version
+			}
+		}
+	})
 	if s.ensureErr != nil {
 		return toolResult([]string{"could not start sshmcp daemon: " + s.ensureErr.Error()}, true)
 	}
@@ -189,8 +203,17 @@ func (s *stdioServer) callTool(params json.RawMessage) map[string]any {
 		}
 		resp, err = callDaemon(s.cfg, p.Name, p.Arguments, 0)
 	}
+	// [2026-12-01 21:31 UTC] OLD — append a note when the running daemon is a different version. Safe to delete this commented block:
+	// 	if err != nil {
+	// 		return toolResult([]string{err.Error()}, true)
+	// 	}
+	// 	return toolResult(resp.Content, resp.IsError)
+	// }
 	if err != nil {
 		return toolResult([]string{err.Error()}, true)
+	}
+	if s.daemonVersion != "" && s.daemonVersion != version {
+		resp.Content = append(resp.Content, fmt.Sprintf("note: the running sshmcp daemon is %s but this binary is %s; it is replaced automatically once it has no sessions, or now with: sshmcp stop", s.daemonVersion, version))
 	}
 	return toolResult(resp.Content, resp.IsError)
 }

@@ -65,6 +65,7 @@ func runDaemon(cfg Config) error {
 
 	d := &daemon{cfg: cfg, mgr: NewManager(cfg), ln: ln, started: time.Now(), done: make(chan struct{})}
 	d.touch()
+	d.mgr.Restore()
 	log.Printf("daemon %s listening on %s (state %s, host-key policy %s)", version, cfg.Socket, cfg.StateDir, cfg.HostKeyPolicy)
 
 	ignoreHangup()
@@ -156,9 +157,13 @@ func (d *daemon) reaper() {
 		case <-t.C:
 		}
 		if d.cfg.SessionIdle > 0 {
+			// [2026-12-01 21:31 UTC] OLD — Disconnect logged 'disconnected by request' for idle closes. Safe to delete this commented block:
+			// 			for _, id := range d.mgr.IdleSessions(d.cfg.SessionIdle) {
+			// 				log.Printf("closing idle session %q", id)
+			// 				_ = d.mgr.Disconnect(id)
+			// 			}
 			for _, id := range d.mgr.IdleSessions(d.cfg.SessionIdle) {
-				log.Printf("closing idle session %q", id)
-				_ = d.mgr.Disconnect(id)
+				_ = d.mgr.CloseSession(id, fmt.Sprintf("idle for more than %s", d.cfg.SessionIdle))
 			}
 		}
 		if d.cfg.IdleExit > 0 && d.mgr.Count() == 0 && d.inflight.Load() == 0 &&

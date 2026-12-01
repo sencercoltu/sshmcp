@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -203,9 +205,18 @@ func (s *Session) OpenShell(o shellOpenOptions) (*Shell, error) {
 				break
 			}
 		}
-	} else if _, ok := s.shells[o.ID]; ok {
-		s.mu.Unlock()
-		return nil, fmt.Errorf("shell %q already exists in session %q", o.ID, s.ID)
+		// [2026-12-01 21:31 UTC] OLD — a lost/exited shell blocked its own id forever. Safe to delete this commented block:
+		// 	} else if _, ok := s.shells[o.ID]; ok {
+		// 		s.mu.Unlock()
+		// 		return nil, fmt.Errorf("shell %q already exists in session %q", o.ID, s.ID)
+		// 	}
+		// 	s.mu.Unlock()
+	} else if old, ok := s.shells[o.ID]; ok {
+		if !old.isClosed() {
+			s.mu.Unlock()
+			return nil, fmt.Errorf("shell %q already exists in session %q", o.ID, s.ID)
+		}
+		delete(s.shells, o.ID) // replace a lost/exited shell with the same id
 	}
 	s.mu.Unlock()
 
@@ -243,11 +254,25 @@ func (s *Session) OpenShell(o shellOpenOptions) (*Shell, error) {
 	sh := &Shell{ID: o.ID, Command: o.Command, Created: time.Now(), sess: ss, stdin: stdin,
 		sig: make(chan struct{}), cols: o.Cols, rows: o.Rows, lastWrite: time.Now()}
 
+	// [2026-12-01 21:31 UTC] OLD — no re-check at insert: two concurrent opens with the same id overwrote each other. Safe to delete this commented block:
+	// 	s.mu.Lock()
+	// 	if s.state == stateClosed {
+	// 		s.mu.Unlock()
+	// 		ss.Close()
+	// 		return nil, errors.New("session closed")
+	// 	}
+	// 	s.shells[sh.ID] = sh
+	// 	s.mu.Unlock()
 	s.mu.Lock()
 	if s.state == stateClosed {
 		s.mu.Unlock()
 		ss.Close()
 		return nil, errors.New("session closed")
+	}
+	if other, ok := s.shells[sh.ID]; ok && !other.isClosed() {
+		s.mu.Unlock()
+		ss.Close()
+		return nil, fmt.Errorf("shell %q already exists in session %q", sh.ID, s.ID)
 	}
 	s.shells[sh.ID] = sh
 	s.mu.Unlock()
@@ -255,10 +280,21 @@ func (s *Session) OpenShell(o shellOpenOptions) (*Shell, error) {
 	go sh.pump(stdout)
 	go func() {
 		err := ss.Wait()
+		// [2026-12-01 21:31 UTC] OLD — a dropped connection showed 'ended: wait: remote command exited without exit status'. Safe to delete this commented block:
+		// info := "exited (code 0)"
+		// var ee *ssh.ExitError
+		// if errors.As(err, &ee) {
+		// info = fmt.Sprintf("exited (code %d)", ee.ExitStatus())
+		// } else if err != nil {
+		// info = "ended: " + err.Error()
+		// }
 		info := "exited (code 0)"
 		var ee *ssh.ExitError
+		var missing *ssh.ExitMissingError
 		if errors.As(err, &ee) {
 			info = fmt.Sprintf("exited (code %d)", ee.ExitStatus())
+		} else if errors.As(err, &missing) || isConnErr(err) {
+			info = "lost: connection closed (open a new shell with the same shell_id)"
 		} else if err != nil {
 			info = "ended: " + err.Error()
 		}
@@ -303,6 +339,51 @@ func (sh *Shell) finish(info string) {
 	sh.closed = true
 	sh.exitInfo = info
 	sh.broadcastLocked()
+}
+
+func (sh *Shell) isClosed() bool {
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	return sh.closed
+}
+
+// safeCut lowers n so buf[:n] does not end inside a UTF-8 rune or an
+// unterminated escape sequence (the remainder stays buffered for the next read).
+func safeCut(buf []byte, n int) int {
+	if n >= len(buf) {
+		return len(buf)
+	}
+	for n > 0 && !utf8.RuneStart(buf[n]) {
+		n--
+	}
+	lo := n - 64
+	if lo < 0 {
+		lo = 0
+	}
+	if i := bytes.LastIndexByte(buf[lo:n], 0x1b); i >= 0 {
+		esc := lo + i
+		seq := buf[esc:n]
+		complete := false
+		if len(seq) >= 2 {
+			switch seq[1] {
+			case '[':
+				for _, c := range seq[2:] {
+					if c >= 0x40 && c <= 0x7e {
+						complete = true
+						break
+					}
+				}
+			case ']', 'P', 'X', '^', '_':
+				complete = bytes.IndexByte(seq, 0x07) >= 0 || bytes.Contains(seq[1:], []byte{0x1b, '\\'})
+			default:
+				complete = true
+			}
+		}
+		if !complete && esc > 0 {
+			n = esc
+		}
+	}
+	return n
 }
 
 func (sh *Shell) markLost(reason string) {
@@ -390,9 +471,14 @@ func (sh *Shell) Read(o shellReadOptions) (string, string) {
 }
 
 func (sh *Shell) takeLocked(o shellReadOptions) (string, string) {
+	// [2026-12-01 21:31 UTC] OLD — a byte cut could split a UTF-8 rune or escape sequence. Safe to delete this commented block:
+	// 	n := len(sh.buf)
+	// 	if o.MaxBytes > 0 && n > o.MaxBytes {
+	// 		n = o.MaxBytes
+	// 	}
 	n := len(sh.buf)
 	if o.MaxBytes > 0 && n > o.MaxBytes {
-		n = o.MaxBytes
+		n = safeCut(sh.buf, o.MaxBytes)
 	}
 	chunk := string(sh.buf[:n])
 	sh.buf = append([]byte{}, sh.buf[n:]...)

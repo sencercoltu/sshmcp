@@ -311,8 +311,12 @@ func (s *Session) Delete(p string, recursive bool) (string, error) {
 		if err != nil {
 			return err
 		}
-		if rp == "/" {
-			return errors.New("refusing to delete /")
+		// [2026-12-01 21:31 UTC] OLD — also refuse the remote home directory. Safe to delete this commented block:
+		// 		if rp == "/" {
+		// 			return errors.New("refusing to delete /")
+		// 		}
+		if home, herr := c.Getwd(); rp == "/" || (herr == nil && path.Clean(rp) == path.Clean(home)) {
+			return fmt.Errorf("refusing to delete %s", rp)
 		}
 		fi, err := c.Lstat(rp)
 		if err != nil {
@@ -415,12 +419,44 @@ func (m *Manager) localPath(p string) (string, error) {
 	if !filepath.IsAbs(p) {
 		p = filepath.Join(root, p)
 	}
+	// [2026-12-01 21:31 UTC] OLD — symlinks inside SSHMCP_LOCAL_ROOT could point outside it. Safe to delete this commented block:
+	// 	p = filepath.Clean(p)
+	// 	rel, err := filepath.Rel(root, p)
+	// 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	// 		return "", fmt.Errorf("local path %s is outside SSHMCP_LOCAL_ROOT (%s)", p, root)
+	// 	}
+	// 	return p, nil
+	// }
 	p = filepath.Clean(p)
-	rel, err := filepath.Rel(root, p)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if realRoot, err := filepath.EvalSymlinks(root); err == nil {
+		root = realRoot
+	}
+	if !within(root, resolveExisting(p)) {
 		return "", fmt.Errorf("local path %s is outside SSHMCP_LOCAL_ROOT (%s)", p, root)
 	}
 	return p, nil
+}
+
+// resolveExisting resolves symlinks in the longest existing prefix of p.
+func resolveExisting(p string) string {
+	rest := ""
+	cur := p
+	for {
+		if r, err := filepath.EvalSymlinks(cur); err == nil {
+			return filepath.Join(r, rest)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return p
+		}
+		rest = filepath.Join(filepath.Base(cur), rest)
+		cur = parent
+	}
+}
+
+func within(root, p string) bool {
+	rel, err := filepath.Rel(root, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 type xferStats struct {

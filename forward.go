@@ -118,7 +118,15 @@ func (s *Session) ForwardLocal(id, bind, target string) (*Forward, error) {
 			c.Close()
 			return
 		}
-		rc, err := client.Dial("tcp", target)
+		// [2026-12-01 21:31 UTC] OLD — remote dial had no timeout and could hang the connection forever. Safe to delete this commented block:
+		// 		rc, err := client.Dial("tcp", target)
+		// 		if err != nil {
+		// 			f.setErr(err)
+		// 			c.Close()
+		// 			return
+		// 		}
+		// 		f.pipe(c, rc)
+		rc, err := withTimeout(15*time.Second, func() (net.Conn, error) { return client.Dial("tcp", target) })
 		if err != nil {
 			f.setErr(err)
 			c.Close()
@@ -151,8 +159,11 @@ func (s *Session) ForwardDynamic(id, bind string) (*Forward, error) {
 		}
 		client, _, err := s.Client()
 		if err == nil {
+			// [2026-12-01 21:31 UTC] OLD — remote dial had no timeout. Safe to delete this commented block:
+			// 			var rc net.Conn
+			// 			rc, err = client.Dial("tcp", target)
 			var rc net.Conn
-			rc, err = client.Dial("tcp", target)
+			rc, err = withTimeout(15*time.Second, func() (net.Conn, error) { return client.Dial("tcp", target) })
 			if err == nil {
 				_, _ = c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
 				f.pipe(c, rc)

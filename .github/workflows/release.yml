@@ -28,8 +28,12 @@ jobs:
           else
             VERSION="0.0.0-dev.${GITHUB_SHA::7}"
           fi
+          # [2026-12-01 21:31 UTC] OLD — unit tests were not run before building. Safe to delete these 2 lines:
+          # go mod tidy
+          # go vet ./...
           go mod tidy
           go vet ./...
+          go test -race ./...
           mkdir -p dist
           for target in linux/amd64 linux/arm64 linux/arm darwin/amd64 darwin/arm64; do
             os="${target%/*}"; arch="${target#*/}"

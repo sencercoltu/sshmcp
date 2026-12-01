@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -475,6 +476,7 @@ type Manager struct {
 	mu       sync.Mutex
 	sessions map[string]*Session
 	khMu     sync.Mutex
+	saveMu   sync.Mutex
 }
 
 func NewManager(cfg Config) *Manager {
@@ -545,10 +547,25 @@ func (m *Manager) Connect(id string, o *ConnectOptions, replace bool) (*Session,
 		go s.Close("replaced")
 	}
 	s := newSession(m, id, o)
+	s.persist = m.cfg.Persist && o.persistable()
 	s.connectMu.Lock() // concurrent callers for this id wait for the first dial
 	m.sessions[id] = s
 	m.mu.Unlock()
 
+	// [2026-12-01 21:31 UTC] OLD — successful connects are now saved to sessions.json when persistable. Safe to delete this commented block:
+	// 	err := s.connectLocked()
+	// 	s.connectMu.Unlock()
+	// 	if err != nil {
+	// 		m.mu.Lock()
+	// 		if m.sessions[id] == s {
+	// 			delete(m.sessions, id)
+	// 		}
+	// 		m.mu.Unlock()
+	// 		s.Close("connect failed")
+	// 		return nil, false, err
+	// 	}
+	// 	return s, false, nil
+	// }
 	err := s.connectLocked()
 	s.connectMu.Unlock()
 	if err != nil {
@@ -558,12 +575,32 @@ func (m *Manager) Connect(id string, o *ConnectOptions, replace bool) (*Session,
 		}
 		m.mu.Unlock()
 		s.Close("connect failed")
+		m.save()
 		return nil, false, err
 	}
+	m.save()
 	return s, false, nil
 }
 
-func (m *Manager) Disconnect(id string) error {
+// [2026-12-01 21:31 UTC] OLD — Disconnect now delegates to CloseSession so idle closes log the real reason and sessions.json is updated. Safe to delete this commented block:
+//
+//	func (m *Manager) Disconnect(id string) error {
+//		m.mu.Lock()
+//		s, ok := m.sessions[id]
+//		if ok {
+//			delete(m.sessions, id)
+//		}
+//		m.mu.Unlock()
+//		if !ok {
+//			return fmt.Errorf("no session %q", id)
+//		}
+//		s.Close("disconnected by request")
+//		return nil
+//	}
+func (m *Manager) Disconnect(id string) error { return m.CloseSession(id, "disconnected by request") }
+
+// CloseSession closes and forgets a session (also removing it from sessions.json).
+func (m *Manager) CloseSession(id, reason string) error {
 	m.mu.Lock()
 	s, ok := m.sessions[id]
 	if ok {
@@ -573,7 +610,8 @@ func (m *Manager) Disconnect(id string) error {
 	if !ok {
 		return fmt.Errorf("no session %q", id)
 	}
-	s.Close("disconnected by request")
+	s.Close(reason)
+	m.save()
 	return nil
 }
 
@@ -638,6 +676,18 @@ type Session struct {
 	shellSeq      int
 	fwdSeq        int
 	closeCh       chan struct{}
+
+	lastDialAt   time.Time // last failed dial attempt (for fail-fast while a host is down)
+	lastDialErr  error
+	reconnecting bool // background reconnect loop running
+	persist      bool // saved to sessions.json and restored after a daemon restart
+}
+
+// touch records activity (keeps the session from being closed as idle).
+func (s *Session) touch() {
+	s.mu.Lock()
+	s.lastUsed = time.Now()
+	s.mu.Unlock()
 }
 
 func newSession(m *Manager, id string, o *ConnectOptions) *Session {
@@ -648,13 +698,25 @@ func newSession(m *Manager, id string, o *ConnectOptions) *Session {
 
 // connectLocked dials and installs a new connection. Caller holds connectMu.
 func (s *Session) connectLocked() error {
+	// [2026-12-01 21:31 UTC] OLD — failed dials are now also recorded for fail-fast/backoff. Safe to delete this commented block:
+	// 	r, err := s.m.dial(s.opts)
+	// 	if err != nil {
+	// 		s.mu.Lock()
+	// 		s.lastErr = err.Error()
+	// 		s.mu.Unlock()
+	// 		return err
+	// 	}
 	r, err := s.m.dial(s.opts)
 	if err != nil {
 		s.mu.Lock()
 		s.lastErr = err.Error()
+		s.lastDialAt, s.lastDialErr = time.Now(), err
 		s.mu.Unlock()
 		return err
 	}
+	s.mu.Lock()
+	s.lastDialErr = nil
+	s.mu.Unlock()
 	s.mu.Lock()
 	if s.state == stateClosed {
 		s.mu.Unlock()
@@ -754,6 +816,51 @@ func (s *Session) markDown(gen int, reason string) {
 	for i := len(jumps) - 1; i >= 0; i-- {
 		jumps[i].Close()
 	}
+	s.startReconnectLoop()
+}
+
+// startReconnectLoop re-dials a dropped session in the background with
+// exponential backoff (2s .. 60s), so it is usually back before the next call.
+func (s *Session) startReconnectLoop() {
+	s.mu.Lock()
+	if s.reconnecting || s.state != stateDisconnected || !s.opts.AutoReconnect {
+		s.mu.Unlock()
+		return
+	}
+	s.reconnecting = true
+	s.mu.Unlock()
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			s.reconnecting = false
+			s.mu.Unlock()
+		}()
+		delay := 2 * time.Second
+		for attempt := 1; ; attempt++ {
+			select {
+			case <-s.closeCh:
+				return
+			case <-time.After(delay):
+			}
+			s.mu.Lock()
+			st := s.state
+			s.mu.Unlock()
+			if st != stateDisconnected {
+				return
+			}
+			err := s.reconnect(false, true)
+			if err == nil {
+				log.Printf("session %q: background reconnect succeeded (attempt %d)", s.ID, attempt)
+				return
+			}
+			if attempt == 1 || attempt%10 == 0 {
+				log.Printf("session %q: background reconnect attempt %d failed: %v", s.ID, attempt, err)
+			}
+			if delay *= 2; delay > time.Minute {
+				delay = time.Minute
+			}
+		}
+	}()
 }
 
 // Client returns a live client, transparently reconnecting if allowed.
@@ -785,15 +892,38 @@ func (s *Session) Client() (*ssh.Client, int, error) {
 	return s.client, s.gen, nil
 }
 
+// [2026-12-01 21:31 UTC] OLD — split into Reconnect + reconnect(force, background) to add fail-fast after a recent failed dial. Safe to delete this commented block:
+// // Reconnect re-dials. With force=true an existing live connection is dropped first.
+//
+//	func (s *Session) Reconnect(force bool) error {
+//		s.connectMu.Lock()
+//		defer s.connectMu.Unlock()
+//		s.mu.Lock()
+//		st, gen := s.state, s.gen
+//		s.mu.Unlock()
+//		if st == stateClosed {
+//			return fmt.Errorf("session %q is closed", s.ID)
+//		}
+//
 // Reconnect re-dials. With force=true an existing live connection is dropped first.
-func (s *Session) Reconnect(force bool) error {
+func (s *Session) Reconnect(force bool) error { return s.reconnect(force, false) }
+
+// failFastWindow: calls queued while a host is down return the last dial error
+// instead of each waiting for their own connect timeout.
+const failFastWindow = 5 * time.Second
+
+func (s *Session) reconnect(force, background bool) error {
 	s.connectMu.Lock()
 	defer s.connectMu.Unlock()
 	s.mu.Lock()
 	st, gen := s.state, s.gen
+	lastAt, lastErr := s.lastDialAt, s.lastDialErr
 	s.mu.Unlock()
 	if st == stateClosed {
 		return fmt.Errorf("session %q is closed", s.ID)
+	}
+	if !force && !background && st != stateConnected && lastErr != nil && time.Since(lastAt) < failFastWindow {
+		return fmt.Errorf("host unreachable (attempt %s ago failed: %v); it is retried in the background", time.Since(lastAt).Round(time.Second), lastErr)
 	}
 	if st == stateConnected {
 		if !force {
@@ -944,6 +1074,7 @@ type sessionInfo struct {
 	IdleFor       string   `json:"idle_for"`
 	Reconnects    int      `json:"reconnects"`
 	AutoReconnect bool     `json:"auto_reconnect"`
+	Persistent    bool     `json:"persistent"`
 	Shells        []string `json:"shells,omitempty"`
 	Forwards      []string `json:"forwards,omitempty"`
 }
@@ -953,7 +1084,8 @@ func (s *Session) Info() sessionInfo {
 	defer s.mu.Unlock()
 	i := sessionInfo{SSHSession: s.ID, Target: s.opts.String(), State: s.state, LastError: s.lastErr,
 		ServerVersion: s.serverVersion, HostKey: s.fingerprint, Created: s.createdAt.Format(time.RFC3339),
-		IdleFor: time.Since(s.lastUsed).Round(time.Second).String(), Reconnects: s.reconnects, AutoReconnect: s.opts.AutoReconnect}
+		IdleFor: time.Since(s.lastUsed).Round(time.Second).String(), Reconnects: s.reconnects, AutoReconnect: s.opts.AutoReconnect,
+		Persistent: s.persist}
 	if s.opts.Alias != s.opts.Host {
 		i.Alias = s.opts.Alias
 	}
@@ -969,4 +1101,151 @@ func (s *Session) Info() sessionInfo {
 	sort.Strings(i.Shells)
 	sort.Strings(i.Forwards)
 	return i
+}
+
+// ---------------------------------------------------------------------------
+// Persistence: connection settings (never passwords, passphrases or inline
+// keys) are kept in $SSHMCP_STATE_DIR/sessions.json so a restarted daemon can
+// restore sessions and reconnect them.
+
+type persistedOpts struct {
+	Alias          string         `json:"alias"`
+	Host           string         `json:"host"`
+	Port           int            `json:"port"`
+	User           string         `json:"user"`
+	KeyPaths       []string       `json:"key_paths,omitempty"`
+	ExplicitKey    bool           `json:"explicit_key,omitempty"`
+	UseAgent       bool           `json:"use_agent"`
+	HostKeyPolicy  string         `json:"host_key_policy"`
+	ConnectTimeout time.Duration  `json:"connect_timeout"`
+	Keepalive      time.Duration  `json:"keepalive"`
+	AutoReconnect  bool           `json:"auto_reconnect"`
+	Jump           *persistedOpts `json:"jump,omitempty"`
+}
+
+type persistedSession struct {
+	ID      string        `json:"ssh_session"`
+	Opts    persistedOpts `json:"opts"`
+	Created time.Time     `json:"created_at"`
+}
+
+// persistable: only sessions whose credentials can be found again on disk/agent.
+func (o *ConnectOptions) persistable() bool {
+	for c := o; c != nil; c = c.Jump {
+		if c.Password != "" || c.PrivateKey != "" || c.Passphrase != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func toPersisted(o *ConnectOptions) *persistedOpts {
+	if o == nil {
+		return nil
+	}
+	return &persistedOpts{Alias: o.Alias, Host: o.Host, Port: o.Port, User: o.User, KeyPaths: o.KeyPaths,
+		ExplicitKey: o.explicitKey, UseAgent: o.UseAgent, HostKeyPolicy: o.HostKeyPolicy,
+		ConnectTimeout: o.ConnectTimeout, Keepalive: o.Keepalive, AutoReconnect: o.AutoReconnect, Jump: toPersisted(o.Jump)}
+}
+
+func fromPersisted(p *persistedOpts) *ConnectOptions {
+	if p == nil {
+		return nil
+	}
+	o := &ConnectOptions{Alias: p.Alias, Host: p.Host, Port: p.Port, User: p.User, KeyPaths: p.KeyPaths,
+		explicitKey: p.ExplicitKey, UseAgent: p.UseAgent, HostKeyPolicy: p.HostKeyPolicy,
+		ConnectTimeout: p.ConnectTimeout, Keepalive: p.Keepalive, AutoReconnect: p.AutoReconnect, Jump: fromPersisted(p.Jump)}
+	if o.ConnectTimeout <= 0 {
+		o.ConnectTimeout = 15 * time.Second
+	}
+	if o.HostKeyPolicy == "" {
+		o.HostKeyPolicy = "accept-new"
+	}
+	return o
+}
+
+func (m *Manager) persistPath() string { return filepath.Join(m.cfg.StateDir, "sessions.json") }
+
+// save writes all persistable sessions. Called after connects and closes, but
+// not on daemon shutdown, so a restart restores what was open.
+func (m *Manager) save() {
+	if !m.cfg.Persist {
+		return
+	}
+	m.saveMu.Lock()
+	defer m.saveMu.Unlock()
+	m.mu.Lock()
+	list := []persistedSession{}
+	for _, s := range m.sessions {
+		s.mu.Lock()
+		keep := s.persist
+		s.mu.Unlock()
+		if keep {
+			list = append(list, persistedSession{ID: s.ID, Opts: *toPersisted(s.opts), Created: s.createdAt})
+		}
+	}
+	m.mu.Unlock()
+	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
+	b, err := json.MarshalIndent(list, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := m.persistPath() + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		log.Printf("saving sessions: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, m.persistPath()); err != nil {
+		log.Printf("saving sessions: %v", err)
+	}
+}
+
+// Restore re-creates saved sessions (disconnected) and reconnects them in the background.
+func (m *Manager) Restore() {
+	if !m.cfg.Persist {
+		return
+	}
+	b, err := os.ReadFile(m.persistPath())
+	if err != nil {
+		return
+	}
+	var list []persistedSession
+	if err := json.Unmarshal(b, &list); err != nil {
+		log.Printf("ignoring unreadable %s: %v", m.persistPath(), err)
+		return
+	}
+	for _, p := range list {
+		o := fromPersisted(&p.Opts)
+		if o == nil || p.ID == "" {
+			continue
+		}
+		o.fillDefaults(nil)
+		s := newSession(m, p.ID, o)
+		s.persist = true
+		if !p.Created.IsZero() {
+			s.createdAt = p.Created
+		}
+		s.lastErr = "restored after daemon restart; reconnecting"
+		m.mu.Lock()
+		if _, exists := m.sessions[p.ID]; !exists {
+			m.sessions[p.ID] = s
+			m.mu.Unlock()
+			s.startReconnectLoopNow()
+			continue
+		}
+		m.mu.Unlock()
+	}
+	log.Printf("restored %d session(s) from %s", len(list), m.persistPath())
+}
+
+// startReconnectLoopNow dials once immediately, then falls back to the backoff loop.
+func (s *Session) startReconnectLoopNow() {
+	go func() {
+		if err := s.reconnect(false, true); err != nil {
+			log.Printf("session %q: restore connect failed: %v", s.ID, err)
+			s.startReconnectLoop()
+		} else {
+			log.Printf("session %q: restored and connected", s.ID)
+		}
+	}()
 }
