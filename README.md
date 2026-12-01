@@ -38,24 +38,28 @@ Or run `./build.sh`. It needs Go ≥ 1.23. Supported platforms are Linux and mac
 
 ## MCPJungle
 
-1. Put the binary somewhere the MCPJungle container can see it and mount your keys. Add to the mcpjungle service in your Arcane compose:
+Run on the Docker host:
 
-   ```yaml
-       init: true                     # reaps the detached daemon / old daemons
-       volumes:
-         - /docker/mcpjungle/sshmcp/sshmcp:/usr/local/bin/sshmcp:ro
-         - /docker/mcpjungle/sshmcp/state:/sshmcp-state
-         - /docker/mcpjungle/sshmcp/ssh:/root/.ssh:ro   # id_ed25519, config, known_hosts
-   ```
+```sh
+wget -qO- https://raw.githubusercontent.com/sencercoltu/sshmcp/main/install-sshmcp.sh | sh
+```
 
-2. Register it (see `mcpjungle-sshmcp.json`), after removing the old remote-shell server and its wrapper:
+It downloads the latest release for the host's CPU and verifies it against `SHA256SUMS`. Then it installs it to `/docker/mcpjungle/root/.local/bin/sshmcp`, which is `/root/.local/bin/sshmcp` in the container. It also writes the server config and registers it in the running `mcpjungle` container as `remote-shell`, replacing any existing registration with that name. Rerun the same command to upgrade.
 
-   ```sh
-   mcpjungle deregister remote-shell
-   mcpjungle register -c ./mcpjungle-sshmcp.json
-   ```
+It assumes your compose file mounts `/docker/mcpjungle/root:/root`. Add `init: true` to the service so exited processes are reaped. Put SSH keys, `config` and `known_hosts` in `/docker/mcpjungle/root/.ssh`.
 
-   This keeps the server name `remote-shell`, so tool names stay `remote-shell__ssh_*` like before. The `docker_*` tools are not included.
+Options go after `sh -s --`:
+
+| Option | Effect |
+|---|---|
+| `--no-register` | Only install the binary and write the config. |
+| `--restart` | Stop an older daemon even if it has open sessions. |
+| `--version 0.1.2` | Install a specific release. |
+| `--root`, `--container`, `--name` | Change the defaults. |
+
+For example: `... | sh -s -- --no-register`.
+
+The `docker_*` tools from remote-shell-mcp are not included.
 
 ## Environment
 

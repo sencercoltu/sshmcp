@@ -2,12 +2,9 @@
   "name": "remote-shell",
   "transport": "stdio",
   "description": "Persistent SSH (sshmcp): sessions, exec, PTY shells, SFTP, port forwards",
-  "command": "/usr/local/bin/sshmcp",
+  "command": "/root/.local/bin/sshmcp",
   "args": ["stdio"],
   "env": {
-    "SSHMCP_STATE_DIR": "/sshmcp-state",
-    "SSHMCP_SSH_CONFIG": "/root/.ssh/config",
-    "SSHMCP_HOST_KEY_POLICY": "accept-new",
     "SSHMCP_SESSION_IDLE": "24h"
   }
 }
