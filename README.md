@@ -20,7 +20,8 @@ The first tool call auto-spawns the daemon (detached with `setsid`). After that,
 
 Behaviour:
 
-- **Keepalive and auto-reconnect.** The daemon sends `keepalive@openssh.com` every 30s. If a connection drops, it redials on the next use. Local and SOCKS forwards keep working, and remote forwards are re-registered. Interactive shells are marked `lost` because a PTY can't survive a reconnect.
+- **Keepalive and auto-reconnect.** The daemon sends `keepalive@openssh.com` every 30s. If a connection drops, it reconnects in the background with backoff (2s up to 60s), and also on the next use. While a host is down, calls fail fast with the last error instead of each waiting for a connect timeout. Local and SOCKS forwards keep working, and remote forwards are re-registered. Interactive shells are marked `lost` because a PTY can't survive a reconnect; open a new one with the same `shell_id`.
+- **Survives daemon restarts.** Sessions are saved to `$SSHMCP_STATE_DIR/sessions.json` and restored and reconnected when a new daemon starts, e.g. after the container restarts. Only connection settings are saved, never passwords, passphrases or inline keys, so sessions using those are not restored. Turn off per session with `persist:false`, or entirely with `SSHMCP_PERSIST=0`.
 - **ssh_config.** Supports `Host` patterns, `HostName`, `User`, `Port`, `IdentityFile`, `ProxyJump` (including chains) and `Include`. It also accepts `user@host:port`.
 - **Auth.** Uses an explicit key or password first, then the IdentityFiles from ssh_config, then `~/.ssh/id_{ed25519,ecdsa,rsa}`, then ssh-agent. Encrypted keys need `passphrase`. A password is also tried for keyboard-interactive and is the default for `sudo`.
 - **Host keys.** The default policy is `accept-new` (TOFU, recorded in `$SSHMCP_STATE_DIR/known_hosts`, with `~/.ssh/known_hosts` also read). A changed key is rejected with the fingerprint and the file/line to fix.
@@ -41,14 +42,16 @@ Or run `./build.sh`. It needs Go ≥ 1.23. Supported platforms are Linux and mac
 Run on the Docker host:
 
 ```sh
-wget -qO- https://raw.githubusercontent.com/sencercoltu/sshmcp/main/install-sshmcp.sh | sh
+wget -qO- https://raw.githubusercontent.com/sencercoltu/sshmcp/main/install-sshmcp.sh | sudo sh
 ```
+
+It needs root, because the files under `/docker/mcpjungle/root` belong to the container's root user and registering uses `docker`.
 
 It downloads the latest release for the host's CPU and verifies it against `SHA256SUMS`. Then it installs it to `/docker/mcpjungle/root/.local/bin/sshmcp`, which is `/root/.local/bin/sshmcp` in the container. It also writes the server config and registers it in the running `mcpjungle` container as `remote-shell`, replacing any existing registration with that name. Rerun the same command to upgrade.
 
 It assumes your compose file mounts `/docker/mcpjungle/root:/root`. Add `init: true` to the service so exited processes are reaped. Put SSH keys, `config` and `known_hosts` in `/docker/mcpjungle/root/.ssh`.
 
-Options go after `sh -s --`:
+Options go after `sudo sh -s --`:
 
 | Option | Effect |
 |---|---|
@@ -57,7 +60,7 @@ Options go after `sh -s --`:
 | `--version 0.1.2` | Install a specific release. |
 | `--root`, `--container`, `--name` | Change the defaults. |
 
-For example: `... | sh -s -- --no-register`.
+For example: `... | sudo sh -s -- --no-register`.
 
 The `docker_*` tools from remote-shell-mcp are not included.
 
@@ -72,13 +75,14 @@ The `docker_*` tools from remote-shell-mcp are not included.
 | `SSHMCP_KEEPALIVE` | `30s` (`0` = off) |
 | `SSHMCP_SESSION_IDLE` | `0` = never close idle sessions (e.g. `12h`) |
 | `SSHMCP_IDLE_EXIT` | `0` = daemon never exits on its own |
-| `SSHMCP_LOCAL_ROOT` | unset; if set, upload/download local paths must be inside it |
+| `SSHMCP_LOCAL_ROOT` | unset; if set, upload/download local paths must be inside it (symlinks are resolved) |
+| `SSHMCP_PERSIST` | `1`: restore sessions after a daemon restart (`0` to disable) |
 
 ## CLI
 
 ```sh
 sshmcp status                 # daemon pid, version, sessions
-sshmcp stop                   # stop daemon (closes all sessions)
+sshmcp stop                   # stop daemon (sessions are restored on the next start)
 sshmcp call ssh_list
 sshmcp call ssh_exec '{"ssh_session":"gx10","command":"uptime"}'
 sshmcp daemon                 # run in the foreground (systemd / sidecar)
