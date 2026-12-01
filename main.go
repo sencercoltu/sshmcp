@@ -20,7 +20,9 @@ import (
 	"time"
 )
 
-var version = "0.1.2"
+// [2026-12-01 21:31 UTC] OLD — version bump for the bug-fix release. Safe to delete:
+// var version = "0.1.2"
+var version = "0.1.3"
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `sshmcp %s — persistent SSH MCP server
@@ -46,6 +48,7 @@ Environment (all optional):
   SSHMCP_SESSION_IDLE     Close sessions unused for this long. Default 0 (never)
   SSHMCP_IDLE_EXIT        Daemon exits after this long with no sessions. Default 0 (never)
   SSHMCP_LOCAL_ROOT       If set, ssh_upload/ssh_download local paths must be inside it
+  SSHMCP_PERSIST          Restore sessions after a daemon restart. Default true
 `, version)
 }
 
